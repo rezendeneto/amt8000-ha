@@ -113,6 +113,10 @@ The tests run the real client against a fake panel that replays status frames ca
 - [caarlos0/homekit-amt8000](https://github.com/caarlos0/homekit-amt8000) — Go HomeKit bridge (protocol reference)
 - [elvis-epx/alarme-intelbras](https://github.com/elvis-epx/alarme-intelbras) — Protocol documentation
 
+## Brand images
+
+`custom_components/amt8000/brand/` holds the integration's icon and logo (light and dark). They are original artwork, not Intelbras marks.
+
 ## License
 
 MIT License
