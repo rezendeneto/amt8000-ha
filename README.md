@@ -115,7 +115,7 @@ The tests run the real client against a fake panel that replays status frames ca
 
 ## Brand images
 
-`custom_components/amt8000/brand/` holds the integration's icon and logo (light and dark). They are original artwork, not Intelbras marks.
+`custom_components/amt8000/brand/` holds the integration's icon and logo, made from the Intelbras logo ([Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Logotipo_da_Intelbras.svg)). Intelbras is a trademark of Intelbras S.A.; this is a community integration, not affiliated with or endorsed by Intelbras.
 
 ## License
 
