@@ -1,0 +1,48 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Intelbras AMT-8000",
+        "description": "Conecte-se à sua central de alarme Intelbras AMT-8000.",
+        "data": {
+          "host": "Host",
+          "port": "Porta",
+          "password": "Senha de acesso remoto",
+          "num_zones": "Número de zonas",
+          "num_partitions": "Número de partições",
+          "away_partitions": "Partições do modo Ausente (separadas por vírgula, 0 = todas)",
+          "stay_partitions": "Partições do modo Em casa (separadas por vírgula, vazio = sem modo Em casa)",
+          "night_partitions": "Partições do modo Noturno (separadas por vírgula, vazio = sem modo Noturno)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Não foi possível conectar à central. Verifique o host e a porta.",
+      "invalid_auth": "Senha inválida.",
+      "invalid_partitions": "Use números de partição de 1 a 16 separados por vírgula, ou só 0 para todas.",
+      "away_required": "O modo Ausente precisa de pelo menos uma partição (0 = todas).",
+      "unknown": "Erro inesperado."
+    },
+    "abort": {
+      "already_configured": "Esta central de alarme já está configurada."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Opções da AMT-8000",
+        "data": {
+          "num_zones": "Número de zonas",
+          "num_partitions": "Número de partições",
+          "away_partitions": "Partições do modo Ausente (separadas por vírgula, 0 = todas)",
+          "stay_partitions": "Partições do modo Em casa (separadas por vírgula, vazio = sem modo Em casa)",
+          "night_partitions": "Partições do modo Noturno (separadas por vírgula, vazio = sem modo Noturno)"
+        }
+      }
+    },
+    "error": {
+      "invalid_partitions": "Use números de partição de 1 a 16 separados por vírgula, ou só 0 para todas.",
+      "away_required": "O modo Ausente precisa de pelo menos uma partição (0 = todas)."
+    }
+  }
+}

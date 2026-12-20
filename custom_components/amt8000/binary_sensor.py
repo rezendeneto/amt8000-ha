@@ -1,337 +1,164 @@
-"""Binary sensors for AMT-8000 zones."""
+"""Binary sensors for AMT-8000."""
 
 from __future__ import annotations
 
-import logging
+from collections.abc import Callable
+from typing import Any
 
-from homeassistant.components.binary_sensor import (
-    BinarySensorDeviceClass,
-    BinarySensorEntity,
-)
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity import DeviceInfo, EntityCategory
+from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
+from homeassistant.const import EntityCategory
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import (
-    CONF_HOST,
-    CONF_NUM_ZONES,
-    CONF_PORT,
-    DEFAULT_NUM_ZONES,
-    DEFAULT_PORT,
-    DOMAIN,
-)
+from . import AMTConfigEntry
+from .const import CONF_NUM_ZONES, DEFAULT_NUM_ZONES
 from .coordinator import AMTCoordinator
-
-_LOGGER = logging.getLogger(__name__)
+from .entity import AMTEntity
+from .isec2 import AMTStatus, Zone
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    config_entry: ConfigEntry,
+    entry: AMTConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up binary sensors for zones."""
-    data = hass.data[DOMAIN][config_entry.entry_id]
-    coordinator: AMTCoordinator = data["coordinator"]
-    config = data["config"]
-
+    """Set up zone and system binary sensors."""
+    coordinator = entry.runtime_data.coordinator
+    config = entry.runtime_data.config
     num_zones = config.get(CONF_NUM_ZONES, DEFAULT_NUM_ZONES)
 
     entities: list[BinarySensorEntity] = []
-
-    if coordinator.data and coordinator.data.zones:
-        for zone in coordinator.data.zones[:num_zones]:
-            if zone.enabled:
-                # Zone sensor (open/violated)
-                entities.append(
-                    AMTZoneSensor(
-                        coordinator=coordinator,
-                        config=config,
-                        zone_number=zone.number,
-                    )
-                )
-                # Zone tamper sensor
-                entities.append(
-                    AMTZoneTamperSensor(
-                        coordinator=coordinator,
-                        config=config,
-                        zone_number=zone.number,
-                    )
-                )
-                # Zone low battery sensor
-                entities.append(
-                    AMTZoneBatterySensor(
-                        coordinator=coordinator,
-                        config=config,
-                        zone_number=zone.number,
-                    )
-                )
-
-    # System-level sensors
-    entities.append(
-        AMTSirenSensor(coordinator=coordinator, config=config)
-    )
-    entities.append(
-        AMTTamperSensor(coordinator=coordinator, config=config)
-    )
-    entities.append(
-        AMTZonesFiringSensor(coordinator=coordinator, config=config)
-    )
-
+    for zone in coordinator.data.zones[:num_zones]:
+        if zone.enabled:
+            entities += [
+                AMTZoneSensor(coordinator, config, zone.number),
+                AMTZoneTamperSensor(coordinator, config, zone.number),
+                AMTZoneBatterySensor(coordinator, config, zone.number),
+            ]
+    entities += [
+        AMTSystemSensor(
+            coordinator, config, "siren", "Siren", BinarySensorDeviceClass.SOUND, lambda s: s.siren
+        ),
+        AMTSystemSensor(
+            coordinator,
+            config,
+            "tamper",
+            "System Tamper",
+            BinarySensorDeviceClass.TAMPER,
+            lambda s: s.tamper,
+            diagnostic=True,
+        ),
+        AMTSystemSensor(
+            coordinator,
+            config,
+            "zones_firing",
+            "Zones Firing",
+            BinarySensorDeviceClass.PROBLEM,
+            lambda s: s.zones_firing,
+        ),
+    ]
     async_add_entities(entities)
 
 
-class AMTZoneSensor(CoordinatorEntity[AMTCoordinator], BinarySensorEntity):
-    """Binary sensor for an alarm zone (open/violated)."""
+class _AMTZoneEntity(AMTEntity, BinarySensorEntity):
+    """A per-zone binary sensor."""
 
-    _attr_has_entity_name = True
-
-    def __init__(
-        self,
-        coordinator: AMTCoordinator,
-        config: dict,
-        zone_number: int,
-    ) -> None:
-        """Initialize the zone sensor."""
-        super().__init__(coordinator)
-        self._config = config
-        self._zone_number = zone_number
-
-        host = config.get(CONF_HOST, "unknown")
-        port = config.get(CONF_PORT, DEFAULT_PORT)
-        self._attr_unique_id = f"amt8000_{host}_{port}_zone_{zone_number}"
-        self._attr_name = f"Zone {zone_number}"
-        # Default to motion, can be overridden in HA customization
-        self._attr_device_class = BinarySensorDeviceClass.MOTION
+    def __init__(self, coordinator: AMTCoordinator, config: dict[str, Any], number: int, suffix: str) -> None:
+        super().__init__(coordinator, config, f"zone_{number}{suffix}")
+        self._number = number
 
     @property
-    def device_info(self) -> DeviceInfo:
-        """Return device info."""
-        host = self._config.get(CONF_HOST, "unknown")
-        port = self._config.get(CONF_PORT, DEFAULT_PORT)
-        return DeviceInfo(
-            identifiers={(DOMAIN, f"{host}:{port}")},
-        )
+    def _zone(self) -> Zone | None:
+        return self.coordinator.data.zone(self._number)
 
     @property
     def available(self) -> bool:
-        """Return if entity is available."""
-        return self.coordinator.last_update_success and self.coordinator.data is not None
+        return super().available and self._zone is not None
+
+
+class AMTZoneSensor(_AMTZoneEntity):
+    """Live zone state: on while the sensor detects motion or is open."""
+
+    _attr_device_class = BinarySensorDeviceClass.MOTION
+
+    def __init__(self, coordinator: AMTCoordinator, config: dict[str, Any], number: int) -> None:
+        super().__init__(coordinator, config, number, "")
+        self._attr_name = f"Zone {number}"
 
     @property
     def is_on(self) -> bool | None:
-        """Return true if the zone is open/violated."""
-        if self.coordinator.data is None:
-            return None
-        for zone in self.coordinator.data.zones:
-            if zone.number == self._zone_number:
-                return zone.is_open
-        return None
+        zone = self._zone
+        # Only the live "open" flag. "Violated" is alarm memory, which used to
+        # keep a zone on for weeks after a single trigger.
+        return zone.open if zone else None
 
     @property
-    def extra_state_attributes(self) -> dict:
-        """Return extra attributes."""
-        if self.coordinator.data is None:
+    def extra_state_attributes(self) -> dict[str, Any]:
+        zone = self._zone
+        if zone is None:
             return {}
-        for zone in self.coordinator.data.zones:
-            if zone.number == self._zone_number:
-                return {
-                    "open": zone.open,
-                    "violated": zone.violated,
-                    "bypassed": zone.bypassed,
-                    "tamper": zone.tamper,
-                    "low_battery": zone.low_battery,
-                    "enabled": zone.enabled,
-                }
-        return {}
+        return {
+            "alarm_memory": zone.violated,
+            "bypassed": zone.bypassed,
+            "tamper": zone.tamper,
+            "low_battery": zone.low_battery,
+        }
 
 
-class AMTZoneTamperSensor(CoordinatorEntity[AMTCoordinator], BinarySensorEntity):
-    """Binary sensor for zone tamper status."""
+class AMTZoneTamperSensor(_AMTZoneEntity):
+    """On while the zone's tamper switch is open."""
 
-    _attr_has_entity_name = True
     _attr_device_class = BinarySensorDeviceClass.TAMPER
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 
-    def __init__(
-        self,
-        coordinator: AMTCoordinator,
-        config: dict,
-        zone_number: int,
-    ) -> None:
-        """Initialize the zone tamper sensor."""
-        super().__init__(coordinator)
-        self._config = config
-        self._zone_number = zone_number
-
-        host = config.get(CONF_HOST, "unknown")
-        port = config.get(CONF_PORT, DEFAULT_PORT)
-        self._attr_unique_id = f"amt8000_{host}_{port}_zone_{zone_number}_tamper"
-        self._attr_name = f"Zone {zone_number} Tamper"
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return device info."""
-        host = self._config.get(CONF_HOST, "unknown")
-        port = self._config.get(CONF_PORT, DEFAULT_PORT)
-        return DeviceInfo(identifiers={(DOMAIN, f"{host}:{port}")})
+    def __init__(self, coordinator: AMTCoordinator, config: dict[str, Any], number: int) -> None:
+        super().__init__(coordinator, config, number, "_tamper")
+        self._attr_name = f"Zone {number} Tamper"
 
     @property
     def is_on(self) -> bool | None:
-        """Return true if tampered."""
-        if self.coordinator.data is None:
-            return None
-        for zone in self.coordinator.data.zones:
-            if zone.number == self._zone_number:
-                return zone.tamper
-        return None
+        zone = self._zone
+        return zone.tamper if zone else None
 
 
-class AMTZoneBatterySensor(CoordinatorEntity[AMTCoordinator], BinarySensorEntity):
-    """Binary sensor for zone low battery status."""
+class AMTZoneBatterySensor(_AMTZoneEntity):
+    """Battery device class: on means LOW."""
 
-    _attr_has_entity_name = True
     _attr_device_class = BinarySensorDeviceClass.BATTERY
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 
-    def __init__(
-        self,
-        coordinator: AMTCoordinator,
-        config: dict,
-        zone_number: int,
-    ) -> None:
-        """Initialize the zone battery sensor."""
-        super().__init__(coordinator)
-        self._config = config
-        self._zone_number = zone_number
-
-        host = config.get(CONF_HOST, "unknown")
-        port = config.get(CONF_PORT, DEFAULT_PORT)
-        self._attr_unique_id = f"amt8000_{host}_{port}_zone_{zone_number}_battery"
-        self._attr_name = f"Zone {zone_number} Battery"
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return device info."""
-        host = self._config.get(CONF_HOST, "unknown")
-        port = self._config.get(CONF_PORT, DEFAULT_PORT)
-        return DeviceInfo(identifiers={(DOMAIN, f"{host}:{port}")})
+    def __init__(self, coordinator: AMTCoordinator, config: dict[str, Any], number: int) -> None:
+        super().__init__(coordinator, config, number, "_battery")
+        self._attr_name = f"Zone {number} Battery"
 
     @property
     def is_on(self) -> bool | None:
-        """Return true if battery is OK (False = low)."""
-        if self.coordinator.data is None:
-            return None
-        for zone in self.coordinator.data.zones:
-            if zone.number == self._zone_number:
-                # BinarySensorDeviceClass.BATTERY: on = normal, off = low
-                return not zone.low_battery
-        return None
+        zone = self._zone
+        # Earlier versions returned `not low_battery`, so every healthy
+        # battery showed as low.
+        return zone.low_battery if zone else None
 
 
-class AMTSirenSensor(CoordinatorEntity[AMTCoordinator], BinarySensorEntity):
-    """Binary sensor for the siren status."""
-
-    _attr_has_entity_name = True
-    _attr_device_class = BinarySensorDeviceClass.SOUND
+class AMTSystemSensor(AMTEntity, BinarySensorEntity):
+    """A panel-wide flag."""
 
     def __init__(
         self,
         coordinator: AMTCoordinator,
-        config: dict,
+        config: dict[str, Any],
+        key: str,
+        name: str,
+        device_class: BinarySensorDeviceClass,
+        value: Callable[[AMTStatus], bool],
+        diagnostic: bool = False,
     ) -> None:
-        """Initialize the siren sensor."""
-        super().__init__(coordinator)
-        self._config = config
-
-        host = config.get(CONF_HOST, "unknown")
-        port = config.get(CONF_PORT, DEFAULT_PORT)
-        self._attr_unique_id = f"amt8000_{host}_{port}_siren"
-        self._attr_name = "Siren"
+        super().__init__(coordinator, config, key)
+        self._attr_name = name
+        self._attr_device_class = device_class
+        self._value = value
+        if diagnostic:
+            self._attr_entity_category = EntityCategory.DIAGNOSTIC
 
     @property
-    def device_info(self) -> DeviceInfo:
-        """Return device info."""
-        host = self._config.get(CONF_HOST, "unknown")
-        port = self._config.get(CONF_PORT, DEFAULT_PORT)
-        return DeviceInfo(identifiers={(DOMAIN, f"{host}:{port}")})
-
-    @property
-    def is_on(self) -> bool | None:
-        """Return true if siren is active."""
-        if self.coordinator.data is None:
-            return None
-        return self.coordinator.data.siren
-
-
-class AMTTamperSensor(CoordinatorEntity[AMTCoordinator], BinarySensorEntity):
-    """Binary sensor for the system tamper status."""
-
-    _attr_has_entity_name = True
-    _attr_device_class = BinarySensorDeviceClass.TAMPER
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-
-    def __init__(
-        self,
-        coordinator: AMTCoordinator,
-        config: dict,
-    ) -> None:
-        """Initialize the tamper sensor."""
-        super().__init__(coordinator)
-        self._config = config
-
-        host = config.get(CONF_HOST, "unknown")
-        port = config.get(CONF_PORT, DEFAULT_PORT)
-        self._attr_unique_id = f"amt8000_{host}_{port}_tamper"
-        self._attr_name = "System Tamper"
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return device info."""
-        host = self._config.get(CONF_HOST, "unknown")
-        port = self._config.get(CONF_PORT, DEFAULT_PORT)
-        return DeviceInfo(identifiers={(DOMAIN, f"{host}:{port}")})
-
-    @property
-    def is_on(self) -> bool | None:
-        """Return true if system is tampered."""
-        if self.coordinator.data is None:
-            return None
-        return self.coordinator.data.tamper
-
-
-class AMTZonesFiringSensor(CoordinatorEntity[AMTCoordinator], BinarySensorEntity):
-    """Binary sensor for zones firing status."""
-
-    _attr_has_entity_name = True
-    _attr_device_class = BinarySensorDeviceClass.PROBLEM
-
-    def __init__(
-        self,
-        coordinator: AMTCoordinator,
-        config: dict,
-    ) -> None:
-        """Initialize the zones firing sensor."""
-        super().__init__(coordinator)
-        self._config = config
-
-        host = config.get(CONF_HOST, "unknown")
-        port = config.get(CONF_PORT, DEFAULT_PORT)
-        self._attr_unique_id = f"amt8000_{host}_{port}_zones_firing"
-        self._attr_name = "Zones Firing"
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return device info."""
-        host = self._config.get(CONF_HOST, "unknown")
-        port = self._config.get(CONF_PORT, DEFAULT_PORT)
-        return DeviceInfo(identifiers={(DOMAIN, f"{host}:{port}")})
-
-    @property
-    def is_on(self) -> bool | None:
-        """Return true if zones are firing."""
-        if self.coordinator.data is None:
-            return None
-        return self.coordinator.data.zones_firing
+    def is_on(self) -> bool:
+        return self._value(self.coordinator.data)
