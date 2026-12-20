@@ -14,17 +14,21 @@ CONF_AWAY_PARTITIONS = "away_partitions"
 CONF_STAY_PARTITIONS = "stay_partitions"
 CONF_NIGHT_PARTITIONS = "night_partitions"
 
+# Partition lists use 0 to mean "all partitions".
+ALL = 0
+
 __all__ = [
+    "ALL",
+    "CONF_AWAY_PARTITIONS",
     "CONF_HOST",
+    "CONF_NIGHT_PARTITIONS",
+    "CONF_NUM_PARTITIONS",
+    "CONF_NUM_ZONES",
     "CONF_PASSWORD",
     "CONF_PORT",
-    "DOMAIN",
-    "DEFAULT_PORT",
-    "DEFAULT_NUM_ZONES",
-    "DEFAULT_NUM_PARTITIONS",
-    "CONF_NUM_ZONES",
-    "CONF_NUM_PARTITIONS",
-    "CONF_AWAY_PARTITIONS",
     "CONF_STAY_PARTITIONS",
-    "CONF_NIGHT_PARTITIONS",
+    "DEFAULT_NUM_PARTITIONS",
+    "DEFAULT_NUM_ZONES",
+    "DEFAULT_PORT",
+    "DOMAIN",
 ]

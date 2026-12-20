@@ -1,25 +1,44 @@
-"""Module for AMT-8000 iSec2 protocol communication."""
+"""Intelbras AMT-8000 iSec2 (ISECNet v2) protocol client.
+
+Frame layout, both directions:
+
+    dst(2) src(2) length(2) cmd(2) payload(length - 2) checksum(1)
+
+`length` counts the command and the payload. The checksum is the XOR of every
+preceding byte, inverted. Offsets below are into the payload of a STATUS reply
+(143 bytes) and were checked against a live panel on firmware 3.2.51.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 from dataclasses import dataclass, field
-from enum import IntEnum
+from datetime import datetime
+from enum import IntEnum, StrEnum
 
 _LOGGER = logging.getLogger(__name__)
 
-# Protocol constants
 DST_ID = 0x0000
 SRC_ID = 0x8FE0
 DEVICE_TYPE = 0x00
 SOFTWARE_VERSION = 0x10
 
 TIMEOUT = 5.0
+# Commands whose reply format isn't known yet: wait this long for one, but
+# don't fail when none arrives.
+OPTIONAL_REPLY_TIMEOUT = 1.5
+
+ALL_PARTITIONS = 0xFF
+MAX_PARTITIONS = 16
+MAX_ZONES = 64
+STATUS_PAYLOAD_LEN = 143
+
+HEADER_LEN = 8
 
 
 class Command(IntEnum):
-    """iSec2 protocol commands."""
+    """iSec2 commands."""
 
     AUTH = 0xF0F0
     DISCONNECT = 0xF0F1
@@ -31,56 +50,67 @@ class Command(IntEnum):
     BYPASS = 0x401F
 
 
+class ArmMode(IntEnum):
+    """Sub-command of ARM_DISARM."""
+
+    DISARM = 0x00
+    ARM = 0x01
+    STAY = 0x02
+
+
 class AlarmState(IntEnum):
-    """Alarm global states."""
+    """Global state, bits 5-6 of payload byte 20."""
 
     DISARMED = 0x00
     PARTIAL = 0x01
     ARMED = 0x03
 
 
-class BatteryStatus(IntEnum):
-    """Battery status values."""
+class BatteryStatus(StrEnum):
+    """Main battery status."""
 
-    UNKNOWN = 0x00
-    DEAD = 0x01
-    LOW = 0x02
-    MIDDLE = 0x03
-    FULL = 0x04
+    UNKNOWN = "unknown"
+    MISSING = "missing"
+    SHORT_CIRCUITED = "short_circuited"
+    DEAD = "dead"
+    LOW = "low"
+    MIDDLE = "middle"
+    FULL = "full"
 
     @property
     def level(self) -> int:
-        """Return a percentage level."""
-        mapping = {0: 0, 1: 0, 2: 25, 3: 50, 4: 100}
-        return mapping.get(self.value, 0)
+        """Approximate charge percentage."""
+        return {BatteryStatus.LOW: 20, BatteryStatus.MIDDLE: 50, BatteryStatus.FULL: 100}.get(self, 0)
 
-    @property
-    def is_low(self) -> bool:
-        """Return True if battery is low or worse."""
-        return self.value <= 2
+
+# Partition flag bits (payload byte 21 + partition number).
+PART_ARMED = 0x01
+PART_FIRING = 0x04
+PART_FIRED = 0x08
+PART_STAY = 0x40
+PART_ENABLED = 0x80
 
 
 @dataclass
 class Zone:
-    """Represents a zone (sensor) on the alarm."""
+    """A zone (sensor)."""
 
     number: int
     enabled: bool = False
+    # Live: the sensor currently detects motion / is open.
     open: bool = False
+    # Alarm memory: the zone triggered while armed. The panel clears it on
+    # disarm, so it isn't live state (a zone stayed "violated" for 60+ days
+    # until the next disarm of its partition).
     violated: bool = False
     bypassed: bool = False
     tamper: bool = False
     low_battery: bool = False
 
-    @property
-    def is_open(self) -> bool:
-        """Return True if the zone is currently open or violated."""
-        return self.open or self.violated
-
 
 @dataclass
 class Partition:
-    """Represents a partition on the alarm."""
+    """A partition, numbered 1-16 as the panel and the ARM command number them."""
 
     number: int
     enabled: bool = False
@@ -92,7 +122,7 @@ class Partition:
 
 @dataclass
 class SirenInfo:
-    """Represents a siren status."""
+    """A wireless siren."""
 
     number: int
     tamper: bool = False
@@ -101,7 +131,7 @@ class SirenInfo:
 
 @dataclass
 class RepeaterInfo:
-    """Represents a repeater status."""
+    """A wireless repeater."""
 
     number: int
     tamper: bool = False
@@ -110,9 +140,9 @@ class RepeaterInfo:
 
 @dataclass
 class AMTStatus:
-    """Complete status of the AMT-8000 alarm system."""
+    """Decoded STATUS reply."""
 
-    model: str = "Unknown"
+    model_code: int = 0
     version: str = "0.0.0"
     state: AlarmState = AlarmState.DISARMED
     zones_firing: bool = False
@@ -120,231 +150,217 @@ class AMTStatus:
     siren: bool = False
     tamper: bool = False
     battery: BatteryStatus = BatteryStatus.UNKNOWN
+    panel_time: datetime | None = None
     partitions: list[Partition] = field(default_factory=list)
     zones: list[Zone] = field(default_factory=list)
     sirens: list[SirenInfo] = field(default_factory=list)
     repeaters: list[RepeaterInfo] = field(default_factory=list)
 
+    @property
+    def model(self) -> str:
+        """Model name. Code 0x01 is the classic AMT-8000; others are reported raw."""
+        return "AMT-8000" if self.model_code == 0x01 else f"AMT-8000 (0x{self.model_code:02x})"
+
+    def partition(self, number: int) -> Partition | None:
+        """Return partition `number` (1-16)."""
+        if 1 <= number <= len(self.partitions):
+            return self.partitions[number - 1]
+        return None
+
+    def zone(self, number: int) -> Zone | None:
+        """Return zone `number` (1-64)."""
+        if 1 <= number <= len(self.zones):
+            return self.zones[number - 1]
+        return None
+
+    @property
+    def armed_partitions(self) -> list[int]:
+        """Numbers of the armed partitions."""
+        return [p.number for p in self.partitions if p.enabled and p.armed]
+
+    @property
+    def enabled_partitions(self) -> list[int]:
+        """Numbers of the enabled partitions."""
+        return [p.number for p in self.partitions if p.enabled]
+
 
 class CommunicationError(Exception):
-    """Exception raised for communication errors."""
+    """The panel could not be reached or replied with something unusable."""
 
 
 class AuthError(Exception):
-    """Exception raised for authentication errors."""
+    """The panel rejected the authentication."""
+
+
+class CommandRefused(Exception):
+    """The panel refused a command (for arming, usually open zones)."""
 
 
 def _split_into_octets(n: int) -> bytes:
-    """Split an integer into two bytes (big-endian)."""
-    return bytes([n >> 8 & 0xFF, n & 0xFF])
+    return bytes([(n >> 8) & 0xFF, n & 0xFF])
 
 
 def _merge_octets(buf: bytes | bytearray) -> int:
-    """Merge two bytes into an integer."""
     return buf[0] * 256 + buf[1]
 
 
 def _checksum(buf: bytes | bytearray) -> int:
-    """Calculate XOR checksum for the buffer."""
     check = 0
     for b in buf:
         check ^= b
-    check ^= 0xFF
-    check &= 0xFF
-    return check
+    return (check ^ 0xFF) & 0xFF
 
 
 def _contact_id_encode(password: str) -> list[int]:
-    """Encode the password using ContactID encoding."""
-    buf = []
-    for char in password:
-        digit = int(char) % 10
-        if digit == 0:
-            digit = 0x0A
-        buf.append(digit)
-
-    # Pad 4-digit passwords to 6 digits
+    """Encode a password as ContactID digits (0 is sent as 0x0A)."""
+    buf = [(int(char) % 10) or 0x0A for char in password]
     if len(password) == 4:
         buf = [0x0A, 0x0A] + buf
-
     return buf
 
 
-def _make_payload(cmd: int, data: bytes | list[int] | None = None) -> bytes:
-    """Build a protocol payload."""
-    if data is None:
-        data = []
-    if isinstance(data, bytes):
-        data = list(data)
-
-    dst_id = list(_split_into_octets(DST_ID))
-    src_id = list(_split_into_octets(SRC_ID))
-    length = list(_split_into_octets(len(data) + 2))
-    cmd_bytes = list(_split_into_octets(cmd))
-
-    payload = dst_id + src_id + length + cmd_bytes + data
-    cs = _checksum(payload)
-    return bytes(payload + [cs])
+def make_frame(cmd: int, data: bytes | list[int] | None = None) -> bytes:
+    """Build a request frame."""
+    data = list(data or [])
+    body = (
+        _split_into_octets(DST_ID)
+        + _split_into_octets(SRC_ID)
+        + _split_into_octets(len(data) + 2)
+        + _split_into_octets(cmd)
+        + bytes(data)
+    )
+    return body + bytes([_checksum(body)])
 
 
-def _make_auth_payload(password: str) -> bytes:
-    """Build an authentication payload."""
-    contact_id = _contact_id_encode(password)
-    data = [DEVICE_TYPE] + contact_id + [SOFTWARE_VERSION]
-    return _make_payload(Command.AUTH, data)
+def make_auth_frame(password: str) -> bytes:
+    """Build the AUTH request."""
+    data = [DEVICE_TYPE, *_contact_id_encode(password), SOFTWARE_VERSION]
+    return make_frame(Command.AUTH, data)
 
 
-def _parse_response(buf: bytearray) -> tuple[int, bytearray]:
-    """Parse a protocol response into (command, payload)."""
-    if len(buf) < 8:
-        return 0, bytearray()
-
-    len_payload = _merge_octets(buf[4:6]) - 2
-    cmd = _merge_octets(buf[6:8])
-
-    if len_payload < 0 or len(buf) < 8 + len_payload:
-        return cmd, bytearray()
-
-    payload = buf[8: 8 + len_payload]
-    return cmd, payload
+def parse_frame(frame: bytes | bytearray) -> tuple[int, bytes]:
+    """Validate a complete frame and return (command, payload)."""
+    if len(frame) < HEADER_LEN + 1:
+        raise CommunicationError(f"Frame too short: {len(frame)} bytes")
+    length = _merge_octets(frame[4:6])
+    if length < 2 or len(frame) != HEADER_LEN + length - 2 + 1:
+        raise CommunicationError(f"Frame length mismatch: header says {length}, got {len(frame)}")
+    if _checksum(frame[:-1]) != frame[-1]:
+        raise CommunicationError("Frame checksum mismatch")
+    return _merge_octets(frame[6:8]), bytes(frame[HEADER_LEN:-1])
 
 
-def _parse_status(payload: bytearray) -> AMTStatus:
-    """Parse the status response payload into an AMTStatus object.
+def _bits(payload: bytes, start: int, count: int) -> list[bool]:
+    """Little-endian bitmap: bit j of byte start+i is item i*8+j."""
+    return [bool(payload[start + i] & (1 << j)) for i in range(count) for j in range(8)]
 
-    Based on the Go implementation in caarlos0/homekit-amt8000.
-    The payload is expected to be 143 bytes (the data after the 8-byte header).
+
+def _bcd(b: int) -> int:
+    return (b >> 4) * 10 + (b & 0x0F)
+
+
+def _panel_time(payload: bytes) -> datetime | None:
+    """Panel clock, BCD day-month-year-hour-minute-second at bytes 64-69."""
+    try:
+        day, month, year, hour, minute, second = (_bcd(b) for b in payload[64:70])
+        return datetime(2000 + year, month, day, hour, minute, second)
+    except ValueError:
+        return None
+
+
+def _battery(payload: bytes) -> BatteryStatus:
+    troubles = payload[71]
+    if troubles & (1 << 2):
+        return BatteryStatus.SHORT_CIRCUITED
+    if troubles & (1 << 3):
+        return BatteryStatus.MISSING
+    return {
+        0x01: BatteryStatus.DEAD,
+        0x02: BatteryStatus.LOW,
+        0x03: BatteryStatus.MIDDLE,
+        0x04: BatteryStatus.FULL,
+    }.get(payload[134], BatteryStatus.UNKNOWN)
+
+
+def parse_status(payload: bytes) -> AMTStatus:
+    """Decode a STATUS reply payload.
+
+    Raises CommunicationError on a payload of the wrong size rather than
+    returning defaults: a default status reads as "disarmed, all zones
+    closed", which is the most dangerous possible wrong answer.
     """
-    if len(payload) < 135:
-        _LOGGER.warning(
-            "Status payload too short: %d bytes (expected >= 135)", len(payload)
-        )
-        return AMTStatus()
+    if len(payload) != STATUS_PAYLOAD_LEN:
+        raise CommunicationError(f"Status payload is {len(payload)} bytes, expected {STATUS_PAYLOAD_LEN}")
 
-    # Model
-    model = "AMT-8000" if payload[0] == 1 else "Unknown"
-    version = f"{payload[1]}.{payload[2]}.{payload[3]}"
-
-    # Global state flags from byte 20
     state_byte = payload[20]
-    state_val = (state_byte >> 5) & 0x03
     try:
-        state = AlarmState(state_val)
-    except ValueError:
-        state = AlarmState.DISARMED
+        state = AlarmState((state_byte >> 5) & 0x03)
+    except ValueError as err:
+        raise CommunicationError(f"Unknown alarm state in byte 0x{state_byte:02x}") from err
 
-    zones_firing = (state_byte & 0x08) > 0
-    zones_closed = (state_byte & 0x04) > 0
-    siren = (state_byte & 0x02) > 0
-
-    # Partitions (16 partitions, bytes 21-36)
+    # Byte 21 + N is partition N. Byte 21 itself is not a partition: arming
+    # partition 1 flips byte 22 on a live panel, and byte 21 never changes.
     partitions = []
-    for i in range(16):
-        if 21 + i < len(payload):
-            octet = payload[21 + i]
-            partitions.append(
-                Partition(
-                    number=i + 1,
-                    enabled=(octet & 0x80) > 0,
-                    armed=(octet & 0x01) > 0,
-                    firing=(octet & 0x04) > 0,
-                    fired=(octet & 0x08) > 0,
-                    stay=(octet & 0x40) > 0,
-                )
+    for number in range(1, MAX_PARTITIONS + 1):
+        octet = payload[21 + number]
+        partitions.append(
+            Partition(
+                number=number,
+                enabled=bool(octet & PART_ENABLED),
+                armed=bool(octet & PART_ARMED),
+                firing=bool(octet & PART_FIRING),
+                fired=bool(octet & PART_FIRED),
+                stay=bool(octet & PART_STAY),
             )
-        else:
-            partitions.append(Partition(number=i + 1))
+        )
 
-    # Zones (up to 64 zones)
-    zones = [Zone(number=i + 1) for i in range(64)]
+    enabled = _bits(payload, 12, 8)
+    open_ = _bits(payload, 38, 8)
+    violated = _bits(payload, 46, 8)
+    bypassed = _bits(payload, 54, 8)
+    # Tamper and low-battery maps are only known for the first 56 zones.
+    tamper = _bits(payload, 89, 7) + [False] * 8
+    low_battery = _bits(payload, 105, 7) + [False] * 8
+    zones = [
+        Zone(
+            number=i + 1,
+            enabled=enabled[i],
+            open=open_[i],
+            violated=violated[i],
+            bypassed=bypassed[i],
+            tamper=tamper[i],
+            low_battery=low_battery[i],
+        )
+        for i in range(MAX_ZONES)
+    ]
 
-    # Zone enabled flags: bytes 12-18 (7 bytes, 56 bits)
-    for i in range(min(7, len(payload) - 12)):
-        octet = payload[12 + i]
-        for j in range(8):
-            idx = j + i * 8
-            if idx < 64:
-                zones[idx].enabled = (octet & (1 << j)) > 0
-
-    # Zone open flags: bytes 38-44 (7 bytes)
-    for i in range(min(7, max(0, len(payload) - 38))):
-        octet = payload[38 + i]
-        for j in range(8):
-            idx = j + i * 8
-            if idx < 64:
-                zones[idx].open = (octet & (1 << j)) > 0
-
-    # Zone violated flags: bytes 46-52 (7 bytes)
-    for i in range(min(7, max(0, len(payload) - 46))):
-        octet = payload[46 + i]
-        for j in range(8):
-            idx = j + i * 8
-            if idx < 64:
-                zones[idx].violated = (octet & (1 << j)) > 0
-
-    # Zone bypassed (anulated) flags: bytes 54-61 (8 bytes)
-    for i in range(min(8, max(0, len(payload) - 54))):
-        octet = payload[54 + i]
-        for j in range(8):
-            idx = j + i * 8
-            if idx < 64:
-                zones[idx].bypassed = (octet & (1 << j)) > 0
-
-    # Zone tamper flags: bytes 89-95 (7 bytes)
-    for i in range(min(7, max(0, len(payload) - 89))):
-        octet = payload[89 + i]
-        for j in range(8):
-            idx = j + i * 8
-            if idx < 64:
-                zones[idx].tamper = (octet & (1 << j)) > 0
-
-    # Zone low battery flags: bytes 105-111 (7 bytes)
-    for i in range(min(7, max(0, len(payload) - 105))):
-        octet = payload[105 + i]
-        for j in range(8):
-            idx = j + i * 8
-            if idx < 64:
-                zones[idx].low_battery = (octet & (1 << j)) > 0
-
-    # Sirens
-    sirens = []
-    for i in range(2):
-        siren_info = SirenInfo(number=i + 1)
-        if 99 + i < len(payload):
-            siren_info.tamper = (payload[99 + i] & 0x01) > 0
-        if 115 + i < len(payload):
-            siren_info.low_battery = (payload[115 + i] & 0x01) > 0
-        sirens.append(siren_info)
-
-    # Repeaters
-    repeaters = []
-    for i in range(2):
-        rep = RepeaterInfo(number=i + 1)
-        if 101 + i < len(payload):
-            rep.tamper = (payload[101 + i] & 0x01) > 0
-        if 117 + i < len(payload):
-            rep.low_battery = (payload[117 + i] & 0x01) > 0
-        repeaters.append(rep)
-
-    # Battery
-    battery_val = payload[134] if len(payload) > 134 else 0
-    try:
-        battery = BatteryStatus(battery_val)
-    except ValueError:
-        battery = BatteryStatus.UNKNOWN
-
-    # Tamper
-    tamper = (payload[71] & (1 << 0x01)) > 0 if len(payload) > 71 else False
+    sirens = [
+        SirenInfo(
+            number=i + 1,
+            tamper=bool(payload[99 + i] & 0x01),
+            low_battery=bool(payload[115 + i] & 0x01),
+        )
+        for i in range(2)
+    ]
+    repeaters = [
+        RepeaterInfo(
+            number=i + 1,
+            tamper=bool(payload[101 + i] & 0x01),
+            low_battery=bool(payload[117 + i] & 0x01),
+        )
+        for i in range(2)
+    ]
 
     return AMTStatus(
-        model=model,
-        version=version,
+        model_code=payload[0],
+        version=f"{payload[1]}.{payload[2]}.{payload[3]}",
         state=state,
-        zones_firing=zones_firing,
-        zones_closed=zones_closed,
-        siren=siren,
-        tamper=tamper,
-        battery=battery,
+        zones_firing=bool(state_byte & 0x08),
+        zones_closed=bool(state_byte & 0x04),
+        siren=bool(state_byte & 0x02),
+        tamper=bool(payload[71] & (1 << 1)),
+        battery=_battery(payload),
+        panel_time=_panel_time(payload),
         partitions=partitions,
         zones=zones,
         sirens=sirens,
@@ -352,229 +368,185 @@ def _parse_status(payload: bytearray) -> AMTStatus:
     )
 
 
-class AsyncClient:
-    """Async client to communicate with AMT-8000 via iSec2 protocol."""
+def _describe(err: BaseException) -> str:
+    """str() of a timeout is empty; always name the exception."""
+    return f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
 
-    def __init__(self, host: str, port: int) -> None:
-        """Initialize the client."""
+
+def _is_nack(cmd: int) -> bool:
+    return (cmd & 0xFF00) == 0xF000 and cmd not in (Command.AUTH, Command.DISCONNECT)
+
+
+class AsyncClient:
+    """One TCP session with the panel. Not safe for concurrent use; callers serialize."""
+
+    def __init__(self, host: str, port: int, timeout: float = TIMEOUT) -> None:
         self.host = host
         self.port = port
+        self.timeout = timeout
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
-        self._lock = asyncio.Lock()
 
     async def connect(self) -> None:
-        """Create a new TCP connection."""
+        """Open the TCP connection."""
         try:
             self._reader, self._writer = await asyncio.wait_for(
-                asyncio.open_connection(self.host, self.port),
-                timeout=TIMEOUT,
+                asyncio.open_connection(self.host, self.port), timeout=self.timeout
             )
-        except (asyncio.TimeoutError, OSError) as err:
-            raise CommunicationError(f"Cannot connect to {self.host}:{self.port}: {err}") from err
+        except (TimeoutError, OSError) as err:
+            raise CommunicationError(f"Cannot connect to {self.host}:{self.port}: {_describe(err)}") from err
 
     async def close(self) -> None:
-        """Close the connection."""
-        if self._writer is not None:
-            try:
-                self._writer.close()
-                await self._writer.wait_closed()
-            except Exception:  # noqa: BLE001
-                pass
-            finally:
-                self._writer = None
-                self._reader = None
-
-    async def _send_and_receive(self, payload: bytes, read_size: int = 1024) -> bytearray:
-        """Send payload and read response."""
-        if self._writer is None or self._reader is None:
-            raise CommunicationError("Not connected")
-
-        self._writer.write(payload)
-        await self._writer.drain()
-
+        """Close the TCP connection."""
+        writer, self._writer, self._reader = self._writer, None, None
+        if writer is None:
+            return
         try:
-            data = await asyncio.wait_for(
-                self._reader.read(read_size),
-                timeout=TIMEOUT,
-            )
-        except asyncio.TimeoutError as err:
-            raise CommunicationError("Response timeout") from err
-
-        return bytearray(data)
-
-    async def auth(self, password: str) -> bool:
-        """Authenticate with the alarm panel."""
-        if len(password) not in (4, 6) or not password.isdigit():
-            raise CommunicationError("Password must be 4 or 6 digits")
-
-        payload = _make_auth_payload(password)
-        response = await self._send_and_receive(payload)
-
-        if len(response) < 9:
-            raise CommunicationError("Auth response too short")
-
-        _, resp_payload = _parse_response(response)
-
-        if len(resp_payload) == 0:
-            raise CommunicationError("Empty auth response payload")
-
-        result = resp_payload[0]
-
-        if result == 0:
-            return True
-        if result == 1:
-            raise AuthError("Invalid password")
-        if result == 2:
-            raise AuthError("Incorrect software version")
-        if result == 3:
-            raise AuthError("Alarm panel will call back")
-        if result == 4:
-            raise AuthError("Waiting for user permission")
-
-        raise CommunicationError(f"Unknown auth response: {result}")
-
-    async def status(self) -> AMTStatus:
-        """Get the current status of the alarm system."""
-        payload = _make_payload(Command.STATUS)
-        self._writer.write(payload)
-        await self._writer.drain()
-
-        # Read the header first (variable response size)
-        data = bytearray()
-        try:
-            # Read in chunks until we get enough data
-            chunk = await asyncio.wait_for(
-                self._reader.read(4096),
-                timeout=TIMEOUT,
-            )
-            data.extend(chunk)
-
-            # If we need more data (the Go implementation reads in two passes)
-            if len(data) > 0 and len(data) < data[0] + 6:
-                try:
-                    chunk2 = await asyncio.wait_for(
-                        self._reader.read(4096),
-                        timeout=TIMEOUT,
-                    )
-                    data.extend(chunk2)
-                except asyncio.TimeoutError:
-                    pass  # Use what we have
-
-        except asyncio.TimeoutError as err:
-            raise CommunicationError("Status response timeout") from err
-
-        if len(data) < 9:
-            raise CommunicationError(f"Status response too short: {len(data)} bytes")
-
-        _, resp_payload = _parse_response(data)
-        return _parse_status(resp_payload)
-
-    async def arm(self, partition: int) -> bool:
-        """Arm a partition. Use 0 or 0xFF for all partitions."""
-        if partition == 0:
-            partition = 0xFF
-
-        payload = _make_payload(Command.ARM_DISARM, [partition, 0x01])
-        response = await self._send_and_receive(payload)
-
-        if len(response) < 9:
-            _LOGGER.warning("Arm response too short: %d", len(response))
-            return False
-
-        _, resp_payload = _parse_response(response)
-        if len(resp_payload) > 0:
-            if resp_payload[0] == 0xF0:
-                _LOGGER.warning("Cannot arm: open zones detected")
-                return False
-            if resp_payload[0] == 0x40:
-                return True
-
-        # Also check byte 8 directly as the original code does
-        if len(response) > 8 and response[8] == 0x91:
-            return True
-
-        return True  # Assume success if no error
-
-    async def arm_stay(self, partition: int) -> bool:
-        """Arm a partition in stay mode."""
-        if partition == 0:
-            partition = 0xFF
-
-        payload = _make_payload(Command.ARM_DISARM, [partition, 0x02])
-        response = await self._send_and_receive(payload)
-
-        if len(response) > 8 and response[8] == 0x91:
-            return True
-
-        _, resp_payload = _parse_response(response)
-        if len(resp_payload) > 0 and resp_payload[0] == 0xF0:
-            _LOGGER.warning("Cannot arm stay: open zones detected")
-            return False
-
-        return True
-
-    async def disarm(self, partition: int) -> bool:
-        """Disarm a partition. Use 0 or 0xFF for all partitions."""
-        if partition == 0:
-            partition = 0xFF
-
-        payload = _make_payload(Command.ARM_DISARM, [partition, 0x00])
-        response = await self._send_and_receive(payload)
-
-        if len(response) > 8 and response[8] == 0x91:
-            return True
-
-        return True  # Assume success if no error
-
-    async def panic(self, panic_type: int = 1) -> bool:
-        """Trigger a panic alarm."""
-        payload = _make_payload(Command.PANIC, [panic_type, 0xA5])
-        response = await self._send_and_receive(payload)
-
-        if len(response) > 7 and response[7] == 0xFE:
-            return True
-
-        return True
-
-    async def turn_off_siren(self, partition: int = 0xFF) -> bool:
-        """Turn off the siren."""
-        payload = _make_payload(Command.TURN_OFF_SIREN, [partition])
-        await self._send_and_receive(payload)
-        return True
-
-    async def clean_firings(self) -> bool:
-        """Clean zone firings."""
-        payload = _make_payload(Command.CLEAN_FIRING)
-        await self._send_and_receive(payload)
-        return True
-
-    async def bypass_zone(self, zone: int, bypass: bool = True) -> bool:
-        """Bypass/un-bypass a zone. Zone is 1-indexed."""
-        action = 0x01 if bypass else 0x00
-        payload = _make_payload(Command.BYPASS, [zone - 1, action])
-        await self._send_and_receive(payload)
-        return True
+            writer.close()
+            await asyncio.wait_for(writer.wait_closed(), timeout=self.timeout)
+        except (TimeoutError, OSError):
+            pass
 
     async def disconnect(self) -> None:
-        """Send disconnect command and close."""
+        """Say goodbye, then close."""
+        if self._writer is not None:
+            try:
+                self._writer.write(make_frame(Command.DISCONNECT))
+                await asyncio.wait_for(self._writer.drain(), timeout=self.timeout)
+            except (TimeoutError, OSError):
+                pass
+        await self.close()
+
+    async def _send(self, frame: bytes) -> None:
+        if self._writer is None:
+            raise CommunicationError("Not connected")
         try:
-            if self._writer is not None:
-                payload = _make_payload(Command.DISCONNECT)
-                self._writer.write(payload)
-                await self._writer.drain()
-        except Exception:  # noqa: BLE001
-            pass
+            self._writer.write(frame)
+            await asyncio.wait_for(self._writer.drain(), timeout=self.timeout)
+        except (TimeoutError, OSError) as err:
+            raise CommunicationError(f"Send failed: {_describe(err)}") from err
+
+    async def _read_frame(self, wait: float) -> tuple[int, bytes]:
+        if self._reader is None:
+            raise CommunicationError("Not connected")
+        try:
+            header = await asyncio.wait_for(self._reader.readexactly(HEADER_LEN), wait)
+            rest = await asyncio.wait_for(self._reader.readexactly(_merge_octets(header[4:6]) - 2 + 1), wait)
+        except asyncio.IncompleteReadError as err:
+            raise CommunicationError("Connection closed by the panel") from err
+        except (TimeoutError, OSError) as err:
+            raise CommunicationError(f"Read failed: {_describe(err)}") from err
+        return parse_frame(header + rest)
+
+    async def _request(self, cmd: int, data: list[int] | None = None) -> bytes:
+        """Send a command and return the payload of its reply.
+
+        Frames for other commands are skipped. A NACK frame raises
+        CommandRefused with the panel's code.
+        """
+        await self._send(make_frame(cmd, data))
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.timeout
+        while (left := deadline - loop.time()) > 0:
+            reply_cmd, payload = await self._read_frame(left)
+            if reply_cmd == cmd:
+                return payload
+            if _is_nack(reply_cmd):
+                code = payload.hex(" ") or "none"
+                raise CommandRefused(
+                    f"Panel refused command 0x{cmd:04x} (reply 0x{reply_cmd:04x}, code {code})"
+                )
+            _LOGGER.debug("Skipping unexpected frame 0x%04x: %s", reply_cmd, payload.hex(" "))
+        raise CommunicationError(f"No reply to command 0x{cmd:04x}")
+
+    async def _request_optional_reply(self, cmd: int, data: list[int] | None = None) -> None:
+        """Send a command whose reply isn't characterized; tolerate silence."""
+        saved, self.timeout = self.timeout, OPTIONAL_REPLY_TIMEOUT
+        try:
+            payload = await self._request(cmd, data)
+            _LOGGER.debug("Reply to 0x%04x: %s", cmd, payload.hex(" "))
+        except CommunicationError as err:
+            if self._reader is None:
+                raise
+            _LOGGER.debug("No reply to 0x%04x (%s); assuming accepted", cmd, err)
         finally:
-            await self.close()
+            self.timeout = saved
+
+    async def auth(self, password: str) -> None:
+        """Authenticate the session."""
+        if len(password) not in (4, 6) or not password.isdigit():
+            raise AuthError("Password must be 4 or 6 digits")
+        await self._send(make_auth_frame(password))
+        cmd, payload = await self._read_frame(self.timeout)
+        if cmd != Command.AUTH or not payload:
+            raise CommunicationError(f"Unexpected auth reply 0x{cmd:04x} {payload.hex(' ')}")
+        result = payload[0]
+        if result == 0:
+            return
+        messages = {
+            1: "Invalid password",
+            2: "Incorrect software version",
+            3: "Alarm panel will call back",
+            4: "Waiting for user permission",
+        }
+        raise AuthError(messages.get(result, f"Authentication failed with code {result}"))
+
+    async def status(self) -> AMTStatus:
+        """Read the full panel status."""
+        return parse_status(await self._request(Command.STATUS))
+
+    async def _arm_disarm(self, partition: int, mode: ArmMode) -> int | None:
+        """Send ARM_DISARM and return the partition flags the panel reports back.
+
+        A live panel replies 0x401E with [partition, flags], e.g. `01 91` after
+        arming partition 1 and `01 90` after disarming it.
+        """
+        if partition != ALL_PARTITIONS and not 1 <= partition <= MAX_PARTITIONS:
+            raise ValueError(f"Partition must be 1-{MAX_PARTITIONS} or ALL_PARTITIONS")
+        payload = await self._request(Command.ARM_DISARM, [partition, mode])
+        if len(payload) < 2:
+            raise CommunicationError(f"Short ARM_DISARM reply: {payload.hex(' ')}")
+        if payload[0] != partition:
+            raise CommunicationError(f"ARM_DISARM reply is for partition {payload[0]}, not {partition}")
+        return payload[1]
+
+    async def arm(self, partition: int, stay: bool = False) -> None:
+        """Arm one partition (1-16) or ALL_PARTITIONS."""
+        flags = await self._arm_disarm(partition, ArmMode.STAY if stay else ArmMode.ARM)
+        if partition != ALL_PARTITIONS and flags is not None and not flags & PART_ARMED:
+            raise CommandRefused(f"Partition {partition} did not arm (flags 0x{flags:02x})")
+
+    async def disarm(self, partition: int = ALL_PARTITIONS) -> None:
+        """Disarm one partition (1-16) or ALL_PARTITIONS."""
+        flags = await self._arm_disarm(partition, ArmMode.DISARM)
+        if partition != ALL_PARTITIONS and flags is not None and flags & PART_ARMED:
+            raise CommandRefused(f"Partition {partition} is still armed (flags 0x{flags:02x})")
+
+    async def panic(self, panic_type: int = 0x01) -> None:
+        """Trigger a panic alarm."""
+        await self._request_optional_reply(Command.PANIC, [panic_type, 0xA5])
+
+    async def turn_off_siren(self, partition: int = ALL_PARTITIONS) -> None:
+        """Silence the siren."""
+        await self._request_optional_reply(Command.TURN_OFF_SIREN, [partition])
+
+    async def clean_firings(self) -> None:
+        """Clear alarm memory."""
+        await self._request_optional_reply(Command.CLEAN_FIRING)
+
+    async def bypass_zone(self, zone: int, bypass: bool = True) -> None:
+        """Bypass (or restore) zone 1-64."""
+        if not 1 <= zone <= MAX_ZONES:
+            raise ValueError(f"Zone must be 1-{MAX_ZONES}")
+        await self._request_optional_reply(Command.BYPASS, [zone - 1, 0x01 if bypass else 0x00])
 
 
-async def test_connection(host: str, port: int, password: str) -> bool:
-    """Test if we can connect and authenticate to the alarm."""
+async def test_connection(host: str, port: int, password: str) -> AMTStatus:
+    """Connect, authenticate and read status once."""
     client = AsyncClient(host, port)
     try:
         await client.connect()
         await client.auth(password)
-        return True
+        return await client.status()
     finally:
         await client.disconnect()

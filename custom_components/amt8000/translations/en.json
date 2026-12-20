@@ -7,18 +7,20 @@
         "data": {
           "host": "Host",
           "port": "Port",
-          "password": "Password",
+          "password": "Remote access password",
           "num_zones": "Number of zones",
           "num_partitions": "Number of partitions",
           "away_partitions": "Away partitions (comma-separated, 0 = all)",
-          "stay_partitions": "Home/Stay partitions (comma-separated, leave empty to disable)",
-          "night_partitions": "Night partitions (comma-separated, leave empty to disable)"
+          "stay_partitions": "Home partitions (comma-separated, empty = no Home mode)",
+          "night_partitions": "Night partitions (comma-separated, empty = no Night mode)"
         }
       }
     },
     "error": {
       "cannot_connect": "Unable to connect to the alarm panel. Check host and port.",
       "invalid_auth": "Invalid password.",
+      "invalid_partitions": "Use partition numbers 1-16 separated by commas, or 0 alone for all.",
+      "away_required": "Away mode needs at least one partition (0 = all).",
       "unknown": "Unexpected error."
     },
     "abort": {
@@ -28,12 +30,19 @@
   "options": {
     "step": {
       "init": {
-        "title": "AMT-8000 Options",
+        "title": "AMT-8000 options",
         "data": {
           "num_zones": "Number of zones",
-          "num_partitions": "Number of partitions"
+          "num_partitions": "Number of partitions",
+          "away_partitions": "Away partitions (comma-separated, 0 = all)",
+          "stay_partitions": "Home partitions (comma-separated, empty = no Home mode)",
+          "night_partitions": "Night partitions (comma-separated, empty = no Night mode)"
         }
       }
+    },
+    "error": {
+      "invalid_partitions": "Use partition numbers 1-16 separated by commas, or 0 alone for all.",
+      "away_required": "Away mode needs at least one partition (0 = all)."
     }
   }
 }
